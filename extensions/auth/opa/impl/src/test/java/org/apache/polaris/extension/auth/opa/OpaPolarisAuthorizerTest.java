@@ -20,6 +20,7 @@ package org.apache.polaris.extension.auth.opa;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
@@ -49,6 +50,7 @@ import org.apache.hc.core5.http.HttpException;
 import org.apache.hc.core5.http.io.HttpClientResponseHandler;
 import org.apache.hc.core5.http.io.entity.HttpEntities;
 import org.apache.hc.core5.http.message.BasicClassicHttpResponse;
+import org.apache.iceberg.exceptions.ForbiddenException;
 import org.apache.polaris.core.auth.AuthorizationDecision;
 import org.apache.polaris.core.auth.AuthorizationRequest;
 import org.apache.polaris.core.auth.AuthorizationState;
@@ -670,6 +672,159 @@ public class OpaPolarisAuthorizerTest {
                     .contains("OPA denied authorization")
                     .contains("operation=GET_CATALOG")
                     .contains("principal=alice"));
+  }
+
+  @Test
+  void authorizeDenialMessageIncludesResourceAndReason() {
+    PolarisPrincipal principal = PolarisPrincipal.of("alice", Map.of(), Set.of("role-1"));
+    AuthorizationRequest request = requestWithCatalogTarget(principal);
+    HttpEntity mockEntity =
+        HttpEntities.create(
+            "{\"result\":{\"allow\":false,\"reason\":\"principal lacks CATALOG_MANAGE\"}}");
+    @SuppressWarnings("resource")
+    ClassicHttpResponse mockResponse = new BasicClassicHttpResponse(200);
+    mockResponse.setEntity(mockEntity);
+    PolarisResolutionManifest resolutionManifest = mock(PolarisResolutionManifest.class);
+    AuthorizationState authzState = new AuthorizationState();
+    authzState.setResolutionManifest(resolutionManifest);
+
+    OpaPolarisAuthorizer authorizer =
+        new OpaPolarisAuthorizer(
+            URI.create("http://opa.example.com:8181/v1/data/polaris/allow"),
+            mock(CloseableHttpClient.class),
+            JsonMapper.builder().build(),
+            null) {
+          @Override
+          <T> T httpClientExecute(
+              ClassicHttpRequest request, HttpClientResponseHandler<? extends T> responseHandler)
+              throws HttpException, IOException {
+            return responseHandler.handleResponse(mockResponse);
+          }
+        };
+
+    AuthorizationDecision decision = authorizer.authorize(authzState, request);
+
+    assertThat(decision.isAllowed()).isFalse();
+    assertThat(decision.getMessage())
+        .hasValueSatisfying(
+            message ->
+                assertThat(message)
+                    .contains("principal=alice")
+                    .contains("operation=GET_CATALOG")
+                    .contains("resource=CATALOG:catalog-1")
+                    .contains("reason=principal lacks CATALOG_MANAGE"));
+  }
+
+  @Test
+  void authorizeDenialMessageSupportsReasonsArray() {
+    PolarisPrincipal principal = PolarisPrincipal.of("alice", Map.of(), Set.of("role-1"));
+    AuthorizationRequest request = requestWithCatalogTarget(principal);
+    HttpEntity mockEntity =
+        HttpEntities.create(
+            "{\"result\":{\"allow\":false,\"reasons\":[\"no read grant\",\"no write grant\"]}}");
+    @SuppressWarnings("resource")
+    ClassicHttpResponse mockResponse = new BasicClassicHttpResponse(200);
+    mockResponse.setEntity(mockEntity);
+    PolarisResolutionManifest resolutionManifest = mock(PolarisResolutionManifest.class);
+    AuthorizationState authzState = new AuthorizationState();
+    authzState.setResolutionManifest(resolutionManifest);
+
+    OpaPolarisAuthorizer authorizer =
+        new OpaPolarisAuthorizer(
+            URI.create("http://opa.example.com:8181/v1/data/polaris/allow"),
+            mock(CloseableHttpClient.class),
+            JsonMapper.builder().build(),
+            null) {
+          @Override
+          <T> T httpClientExecute(
+              ClassicHttpRequest request, HttpClientResponseHandler<? extends T> responseHandler)
+              throws HttpException, IOException {
+            return responseHandler.handleResponse(mockResponse);
+          }
+        };
+
+    AuthorizationDecision decision = authorizer.authorize(authzState, request);
+
+    assertThat(decision.isAllowed()).isFalse();
+    assertThat(decision.getMessage())
+        .hasValueSatisfying(
+            message ->
+                assertThat(message).contains("reason=no read grant; no write grant"));
+  }
+
+  @Test
+  void authorizeSurfacesNonOkStatusAsReason() {
+    PolarisPrincipal principal = PolarisPrincipal.of("alice", Map.of(), Set.of("role-1"));
+    AuthorizationRequest request = requestWithCatalogTarget(principal);
+    HttpEntity mockEntity = HttpEntities.create("policy not found");
+    @SuppressWarnings("resource")
+    ClassicHttpResponse mockResponse = new BasicClassicHttpResponse(404);
+    mockResponse.setEntity(mockEntity);
+    PolarisResolutionManifest resolutionManifest = mock(PolarisResolutionManifest.class);
+    AuthorizationState authzState = new AuthorizationState();
+    authzState.setResolutionManifest(resolutionManifest);
+
+    OpaPolarisAuthorizer authorizer =
+        new OpaPolarisAuthorizer(
+            URI.create("http://opa.example.com:8181/v1/data/polaris/allow"),
+            mock(CloseableHttpClient.class),
+            JsonMapper.builder().build(),
+            null) {
+          @Override
+          <T> T httpClientExecute(
+              ClassicHttpRequest request, HttpClientResponseHandler<? extends T> responseHandler)
+              throws HttpException, IOException {
+            return responseHandler.handleResponse(mockResponse);
+          }
+        };
+
+    AuthorizationDecision decision = authorizer.authorize(authzState, request);
+
+    assertThat(decision.isAllowed()).isFalse();
+    assertThat(decision.getMessage())
+        .hasValueSatisfying(
+            message ->
+                assertThat(message)
+                    .contains("reason=OPA endpoint returned HTTP status 404")
+                    .contains("policy not found"));
+  }
+
+  @Test
+  void authorizeOrThrowIncludesPrincipalOperationAndReason() {
+    HttpEntity mockEntity =
+        HttpEntities.create("{\"result\":{\"allow\":false,\"reason\":\"denied by policy\"}}");
+    @SuppressWarnings("resource")
+    ClassicHttpResponse mockResponse = new BasicClassicHttpResponse(200);
+    mockResponse.setEntity(mockEntity);
+
+    OpaPolarisAuthorizer authorizer =
+        new OpaPolarisAuthorizer(
+            URI.create("http://opa.example.com:8181/v1/data/polaris/allow"),
+            mock(CloseableHttpClient.class),
+            JsonMapper.builder().build(),
+            null) {
+          @Override
+          <T> T httpClientExecute(
+              ClassicHttpRequest request, HttpClientResponseHandler<? extends T> responseHandler)
+              throws HttpException, IOException {
+            return responseHandler.handleResponse(mockResponse);
+          }
+        };
+
+    PolarisPrincipal principal = PolarisPrincipal.of("bob", Map.of(), Set.of("analyst"));
+
+    assertThatThrownBy(
+            () ->
+                authorizer.authorizeOrThrow(
+                    principal,
+                    Set.of(),
+                    PolarisAuthorizableOperation.LOAD_TABLE,
+                    (PolarisResolvedPathWrapper) null,
+                    null))
+        .isInstanceOf(ForbiddenException.class)
+        .hasMessageContaining("principal=bob")
+        .hasMessageContaining("operation=LOAD_TABLE")
+        .hasMessageContaining("reason=denied by policy");
   }
 
   @Test

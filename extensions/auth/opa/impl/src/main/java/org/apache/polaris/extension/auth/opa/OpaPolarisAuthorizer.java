@@ -18,8 +18,8 @@
  */
 package org.apache.polaris.extension.auth.opa;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.net.URI;
@@ -159,15 +159,13 @@ class OpaPolarisAuthorizer implements PolarisAuthorizer {
           secondaries = toResourceEntitiesFromSecurable(rootPrivilegeGrantIntent.grantee());
         }
       }
-      boolean allowed =
+      OpaResponse response =
           queryOpa(
               buildOpaAuthorizationInput(request.principal(), operation, targets, secondaries));
-      if (!allowed) {
+      if (!response.allowed()) {
         return AuthorizationDecision.deny(
-            "OPA denied authorization for principal="
-                + request.principal().getName()
-                + " operation="
-                + operation);
+            buildDenialMessage(
+                request.principal().getName(), operation, targets, response.reason()));
       }
     }
     return AuthorizationDecision.allow();
@@ -219,15 +217,19 @@ class OpaPolarisAuthorizer implements PolarisAuthorizer {
       @NonNull PolarisAuthorizableOperation authzOp,
       @Nullable List<PolarisResolvedPathWrapper> targets,
       @Nullable List<PolarisResolvedPathWrapper> secondaries) {
-    boolean allowed =
+    List<ResourceEntity> targetEntities = toResourceEntitiesFromResolvedPaths(targets);
+    OpaResponse response =
         queryOpa(
             buildOpaAuthorizationInput(
                 polarisPrincipal,
                 authzOp,
-                toResourceEntitiesFromResolvedPaths(targets),
+                targetEntities,
                 toResourceEntitiesFromResolvedPaths(secondaries)));
-    if (!allowed) {
-      throw new ForbiddenException("OPA denied authorization");
+    if (!response.allowed()) {
+      throw new ForbiddenException(
+          "%s",
+          buildDenialMessage(
+              polarisPrincipal.getName(), authzOp, targetEntities, response.reason()));
     }
   }
 
@@ -238,11 +240,11 @@ class OpaPolarisAuthorizer implements PolarisAuthorizer {
    * response. The request format follows the OPA REST API specification for data queries.
    *
    * @param input OPA authorization input model
-   * @return true if OPA allows the operation, false otherwise
+   * @return the OPA decision, including an optional human-readable reason when denied
    * @throws RuntimeException if the OPA query fails
    * @see <a href="https://www.openpolicyagent.org/docs/rest-api">OPA REST API Documentation</a>
    */
-  private boolean queryOpa(ImmutableOpaAuthorizationInput input) {
+  private OpaResponse queryOpa(ImmutableOpaAuthorizationInput input) {
     try {
       String inputJson = buildOpaInputJson(input);
 
@@ -274,22 +276,107 @@ class OpaPolarisAuthorizer implements PolarisAuthorizer {
     return httpClient.execute(request, responseHandler);
   }
 
-  private boolean queryOpaCheckResponse(ClassicHttpResponse response) throws IOException {
+  private OpaResponse queryOpaCheckResponse(ClassicHttpResponse response) throws IOException {
     int statusCode = response.getCode();
-    if (statusCode != 200) {
-      return false;
-    }
 
-    // Read and parse response
+    // Read the response body (may be empty, e.g. for some error statuses).
     String responseBody;
     try {
-      responseBody = EntityUtils.toString(response.getEntity());
+      responseBody = response.getEntity() == null ? "" : EntityUtils.toString(response.getEntity());
     } catch (ParseException e) {
       throw new RuntimeException("Failed to parse OPA response", e);
     }
-    ObjectNode respNode = (ObjectNode) objectMapper.readTree(responseBody);
-    return respNode.path("result").path("allow").asBoolean(false);
+
+    if (statusCode != 200) {
+      // A non-200 response is not a policy decision; surface it as the denial reason so operators
+      // can tell an OPA/network problem apart from an actual policy denial.
+      String body = responseBody.isBlank() ? "" : ": " + responseBody.strip();
+      return new OpaResponse(false, "OPA endpoint returned HTTP status " + statusCode + body);
+    }
+
+    JsonNode result = objectMapper.readTree(responseBody).path("result");
+    boolean allowed = result.path("allow").asBoolean(false);
+    return new OpaResponse(allowed, extractReason(result));
   }
+
+  /**
+   * Extracts a human-readable denial reason from the {@code result} object of an OPA response.
+   *
+   * <p>Policies may optionally expose additional detail via a {@code reason} field (a string) or a
+   * {@code reasons} field (an array of strings). Both are supported; when neither is present {@code
+   * null} is returned.
+   */
+  @Nullable
+  private static String extractReason(JsonNode result) {
+    JsonNode reasonNode = result.path("reason");
+    if (reasonNode.isMissingNode() || reasonNode.isNull()) {
+      reasonNode = result.path("reasons");
+    }
+    if (reasonNode.isMissingNode() || reasonNode.isNull()) {
+      return null;
+    }
+    if (reasonNode.isArray()) {
+      List<String> parts = new ArrayList<>();
+      for (JsonNode node : reasonNode) {
+        String text = node.asText().strip();
+        if (!text.isEmpty()) {
+          parts.add(text);
+        }
+      }
+      return parts.isEmpty() ? null : String.join("; ", parts);
+    }
+    String text = reasonNode.asText().strip();
+    return text.isEmpty() ? null : text;
+  }
+
+  /**
+   * Builds a descriptive denial message including the principal, operation, targeted resource(s),
+   * and any reason the OPA policy supplied.
+   */
+  private static String buildDenialMessage(
+      String principal,
+      PolarisAuthorizableOperation operation,
+      List<ResourceEntity> targets,
+      @Nullable String reason) {
+    StringBuilder message =
+        new StringBuilder("OPA denied authorization for principal=")
+            .append(principal)
+            .append(" operation=")
+            .append(operation);
+    String resources = describeResources(targets);
+    if (!resources.isEmpty()) {
+      message.append(" resource=").append(resources);
+    }
+    if (reason != null && !reason.isEmpty()) {
+      message.append(" reason=").append(reason);
+    }
+    return message.toString();
+  }
+
+  /**
+   * Renders the targeted resources as a compact {@code TYPE:parent/.../name} list for inclusion in
+   * denial messages. Returns an empty string for targetless operations.
+   */
+  private static String describeResources(List<ResourceEntity> targets) {
+    if (targets == null || targets.isEmpty()) {
+      return "";
+    }
+    List<String> descriptions = new ArrayList<>();
+    for (ResourceEntity target : targets) {
+      StringBuilder path = new StringBuilder();
+      if (target.parents() != null) {
+        for (ResourceEntity parent : target.parents()) {
+          path.append(parent.name()).append('/');
+        }
+      }
+      path.append(target.name());
+      descriptions.add(target.type() + ":" + path);
+    }
+    return String.join(",", descriptions);
+  }
+
+  /** Result of an OPA authorization query: the decision and an optional denial reason. */
+  private record OpaResponse(boolean allowed, @Nullable String reason) {}
 
   /**
    * Builds the OPA input JSON for the authorization query.

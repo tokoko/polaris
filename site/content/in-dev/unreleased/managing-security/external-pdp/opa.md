@@ -267,6 +267,61 @@ Each parent object has:
 |-------|------|-------------|
 | `request_id` | string | UUID for correlating requests with logs |
 
+### Response Document Structure
+
+Polaris reads the OPA decision from the `result` object of the response:
+
+```json
+{
+  "result": {
+    "allow": false,
+    "reason": "principal is not a member of a role granting TABLE_READ_DATA on my_catalog.schema1.my_table"
+  }
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `allow` | boolean | Required. `true` authorizes the operation; anything else (including a missing field) denies it. |
+| `reason` | string | Optional. A human-readable explanation surfaced in the denial error returned to the client and logs. |
+| `reasons` | array | Optional alternative to `reason`. An array of strings that Polaris joins with `; ` into a single explanation. |
+
+When a policy denies a request, Polaris raises a `403 Forbidden` whose message includes the principal, the attempted operation, and the targeted resource(s). If the policy also returns a `reason` (or `reasons`), that explanation is appended, for example:
+
+```
+OPA denied authorization for principal=alice operation=LOAD_TABLE_WITH_READ_DELEGATION resource=TABLE:my_catalog/schema1/my_table reason=principal is not a member of a role granting TABLE_READ_DATA on my_catalog.schema1.my_table
+```
+
+Returning a `reason` is optional but recommended: it makes denials far easier to diagnose without needing access to OPA decision logs. To emit one, have your policy compute a message alongside the `allow` rule, for example:
+
+```rego
+package polaris.authz
+
+import future.keywords.if
+import future.keywords.in
+
+default allow := false
+
+allow if {
+    "ANALYST" in input.actor.roles
+    input.action == "LOAD_TABLE_WITH_READ_DELEGATION"
+}
+
+reason := msg if {
+    not allow
+    msg := sprintf(
+        "principal %q with roles %v is not permitted to perform %q",
+        [input.actor.principal, input.actor.roles, input.action],
+    )
+}
+```
+
+{{< alert warning "Avoid leaking sensitive details" >}}
+The `reason` is returned to the calling client. Keep it descriptive enough to be actionable, but avoid embedding secrets or information the caller should not see.
+{{< /alert >}}
+
+If OPA cannot be reached or returns a non-`200` status, Polaris denies the request and reports the HTTP status (and any response body) as the reason, which helps distinguish a policy denial from an OPA connectivity or configuration problem.
+
 ### Policy Example
 
 ```rego
